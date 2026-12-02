@@ -1,3 +1,17 @@
+<div align="center">
+
+# 🚀 [**OPEN THE LIVE WEBSITE →**](https://albayraq-robotics-studio.onrender.com)
+
+### 👉 **[albayraq-robotics-studio.onrender.com](https://albayraq-robotics-studio.onrender.com)** 👈
+
+[![Open the live app](https://img.shields.io/badge/%E2%96%B6%20OPEN%20THE%20LIVE%20APP-CLICK%20HERE-FF4D00?style=for-the-badge&logo=render&logoColor=white)](https://albayraq-robotics-studio.onrender.com)
+
+<sub>Free-tier hosting may take a few seconds to wake on the first visit.</sub>
+
+</div>
+
+---
+
 # Albayraq Robotics Blueprint Studio
 
 Describe a robot in one sentence and get a complete, budget-aware build:
