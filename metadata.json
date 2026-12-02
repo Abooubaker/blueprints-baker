@@ -1,0 +1,6 @@
+{
+  "name": "Albayraq — Robotics Blueprint Studio",
+  "description": "Budget-aware robotics engineering workspace: describe any robot, plan parts in JOD across stores, credit the parts you already own, inspect schematics, simulate 3D chassis prints, and generate firmware.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
