@@ -39,6 +39,34 @@ plan, starter firmware, a parametric 3D-printable chassis, and a cost roll-up.
 - **Complete build artifacts** — specification, BOM, electrical schematic,
   firmware bundles, mechanical/STL output, cost report, and documentation.
 
+## Workspace
+
+- **Project lifecycle** — create, edit, duplicate, archive/restore, and delete
+  builds; dashboard filters for status, archetype, and sort order.
+- **Specification flow** — edit, validate, approve, and version the brief; keep
+  a revision history and restore an earlier revision.
+- **Validation** — deterministic checks for pin conflicts, missing ground/power,
+  driver requirements, logic-level mismatch, power margin, mass/clearance, and
+  firmware pin usage.
+- **Exports** — printable build guide and a ZIP bundle with the BOM, firmware,
+  docs, and guide.
+- **Collaboration** — artifact comments/annotations and read-only share links
+  with optional expiry and revocation.
+- **Freshness** — builds are marked stale with a reason when the budget, parts,
+  stores, or spec change, so the plan can be regenerated deliberately.
+
+## API and operations
+
+- `GET /health` and `GET /metrics` for monitoring.
+- Project, specification, revision, share, comment, export, and
+  `POST /api/v1/projects/:id/refresh-prices` endpoints.
+- Security headers, request logging, and rate limiting on the API.
+- JSON persistence via `DATA_FILE` (default `.data/state.json`).
+- CI runs TypeScript lint, production build, and `npm audit`; `render.yaml`
+  deploys the app as a single Node service.
+
+See [ROADMAP.md](ROADMAP.md) for deferred platform-scale work.
+
 ## Budget model
 
 | Tier | Ceiling | Part target | Typical unlocks |
