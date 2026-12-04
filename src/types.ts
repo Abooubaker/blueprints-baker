@@ -183,6 +183,9 @@ export interface StoreOffer {
   availability: string;
   is_estimate: boolean;
   note: string;
+  /** When this price was observed, and where it came from. */
+  observed_at?: string;
+  source?: string;
 }
 
 export interface OwnedPart {
@@ -247,6 +250,9 @@ export interface ComponentResearchOutput {
   unlocked_features?: string[];
   upgrade_paths?: string[];
   sources: string[];
+  /** Price provenance so a budget never silently goes stale. */
+  price_observed_at?: string;
+  price_source?: string;
 }
 
 export interface RobotIdentification {
@@ -457,6 +463,50 @@ export interface RobotSpecificationDraft {
   confidence: number;
 }
 
+export interface ValidationFinding {
+  code: string;
+  severity: IssueSeverity;
+  area: 'electrical' | 'mechanical' | 'firmware' | 'cost';
+  message: string;
+  remediation: string;
+  refs: string[];
+}
+
+export interface ValidationReport {
+  checked_at: string;
+  error_count: number;
+  warning_count: number;
+  findings: ValidationFinding[];
+}
+
+export interface ProjectRevision {
+  id: string;
+  project_id: string;
+  label: string;
+  created_at: string;
+  build: BuildArtifact;
+}
+
+export interface ProjectComment {
+  id: string;
+  project_id: string;
+  artifact: string;
+  ref: string;
+  author: string;
+  body: string;
+  created_at: string;
+}
+
+export interface ShareLink {
+  token: string;
+  project_id: string;
+  label: string;
+  created_at: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+  url: string;
+}
+
 export interface BuildArtifact {
   project_id: string;
   project_name: string;
@@ -471,6 +521,9 @@ export interface BuildArtifact {
   mechanical: MechanicalOutput | null;
   cost: CostEstimate | null;
   budget_plan?: BudgetPlan | null;
+  validation?: ValidationReport | null;
+  stale?: boolean;
+  stale_reason?: string | null;
   documentation: ProjectDocumentation;
   missing: string[];
   warnings: string[];

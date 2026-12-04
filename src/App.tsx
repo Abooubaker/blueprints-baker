@@ -8,7 +8,9 @@ import { PartsModule } from '@/src/components/modules/PartsModule';
 import { WiringModule } from '@/src/components/modules/WiringModule';
 import { DashboardView } from '@/src/components/workspace/DashboardView';
 import { GuidedWizard } from '@/src/components/workspace/GuidedWizard';
+import { ManageView } from '@/src/components/workspace/ManageView';
 import { ProjectOverview } from '@/src/components/workspace/ProjectOverview';
+import { SharedBuildView } from '@/src/components/workspace/SharedBuildView';
 import { WorkspaceShell } from '@/src/components/workspace/WorkspaceShell';
 import { api } from '@/src/lib/api';
 import { PROJECT_MODULES } from '@/src/lib/constants';
@@ -53,7 +55,11 @@ function ProjectWorkspaceRoute({
   }, [projectId]);
 
   const moduleMeta = PROJECT_MODULES.find((m) => m.slug === moduleSlug);
-  const breadcrumbs = ['Projects', project?.name ?? 'Loading...', ...(moduleMeta ? [moduleMeta.label] : ['Overview'])];
+  const breadcrumbs = [
+    'Projects',
+    project?.name ?? 'Loading...',
+    ...(moduleSlug === 'manage' ? ['Manage'] : moduleMeta ? [moduleMeta.label] : ['Overview']),
+  ];
 
   return (
     <WorkspaceShell
@@ -96,6 +102,14 @@ function ProjectWorkspaceRoute({
         <CostModule projectId={projectId} build={build} onNavigate={onNavigate} />
       ) : moduleSlug === 'docs' ? (
         <DocsModule projectId={projectId} build={build} onNavigate={onNavigate} />
+      ) : moduleSlug === 'manage' ? (
+        <ManageView
+          project={project}
+          build={build}
+          onProjectUpdated={setProject}
+          onBuildUpdated={setBuild}
+          onNavigate={onNavigate}
+        />
       ) : (
         <ProjectOverview
           project={project}
@@ -157,6 +171,11 @@ export default function App() {
         />
       </WorkspaceShell>
     );
+  }
+
+  const shareMatch = pathname.match(/^\/share\/([^/]+)$/);
+  if (shareMatch) {
+    return <SharedBuildView token={shareMatch[1]} onNavigate={navigate} />;
   }
 
   const match = pathname.match(/^\/projects\/([^/]+)(?:\/([^/]+))?$/);

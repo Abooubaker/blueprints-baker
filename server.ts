@@ -19,6 +19,18 @@ import {
   tierRank,
   type CatalogPart,
 } from './src/lib/robotics.ts';
+import {
+  JsonPersistence,
+  buildValidationReport,
+  createZip,
+  escapeHtml,
+  rateLimit,
+  renderGuideHtml,
+  requestLogger,
+  securityHeaders,
+  shortId,
+  type PersistedState,
+} from './server/platform.ts';
 import type {
   BomItem,
   BudgetPlan,
@@ -30,6 +42,7 @@ import type {
   ComponentCandidate,
   CostEstimate,
   Difficulty,
+  DriveType,
   ElectricalArtifact,
   ElectricalConnection,
   ElectricalNode,
@@ -43,9 +56,13 @@ import type {
   PrintMaterial,
   PrintMaterialQuote,
   PrintSettings,
+  ProjectComment,
+  ProjectRevision,
+  ProjectStatus,
   ProjectSummary,
   RobotIdentification,
   RobotType,
+  ShareLink,
   StoreName,
   StoreOffer,
   TargetPlatform,
@@ -304,6 +321,7 @@ function makeOffers(
   const variance = ((seed % 9) - 4) * 0.01;
   const q = encodeURIComponent(`${manufacturer} ${model}`.trim());
   const slug = encodeURIComponent(name.toLowerCase().replace(/\s+/g, '-'));
+  const observedAt = new Date().toISOString();
 
   return activeShops
     .map((store) => {
@@ -317,6 +335,8 @@ function makeOffers(
         availability: meta.availability,
         is_estimate: true,
         note: 'Curated JOD estimate; confirm live price and stock before ordering.',
+        observed_at: observedAt,
+        source: `${meta.label} catalog estimate`,
       };
     })
     .sort((a, b) => Number(a.price_jod) - Number(b.price_jod));
@@ -1461,6 +1481,8 @@ function generateCustomBuild(project: ProjectSummary, prefs: BuildPreferences): 
         ? [`Reach ${nextTier.minJod} JD (${nextTier.label}) to unlock: ${nextTier.unlocks.join(', ')}.`]
         : ['Top tier reached — remaining headroom can be spent on spares and telemetry.'],
       sources: ['Albayraq Curated Library v2026.1'],
+      price_observed_at: now,
+      price_source: 'Curated JOD catalog; evaluated at the cheapest selected-store offer.',
     },
     electrical: electricalPlan,
     programming: {
@@ -1508,6 +1530,31 @@ function generateCustomBuild(project: ProjectSummary, prefs: BuildPreferences): 
     missing: [],
     warnings: [],
   };
+
+  // Deterministic checks run after the artifacts exist so the report can reason
+  // about the real pin map, chassis, and firmware rather than model prose.
+  build.validation = buildValidationReport(build);
+  for (const item of build.validation.findings) {
+    if (item.severity === 'error' && !build.missing.includes(item.message)) {
+      build.missing.push(item.message);
+    }
+    if (item.severity === 'warning' && !build.warnings.includes(item.message)) {
+      build.warnings.push(item.message);
+    }
+  }
+  const knownCodes = new Set(electricalPlan.issues.map((issue) => issue.code));
+  for (const item of build.validation.findings) {
+    if (item.area === 'electrical' && !knownCodes.has(item.code)) {
+      electricalPlan.issues.push({
+        code: item.code,
+        severity: item.severity,
+        message: item.message,
+        refs: item.refs,
+        remediation: item.remediation,
+      });
+      knownCodes.add(item.code);
+    }
+  }
 
   const electrical: ElectricalArtifact = {
     project_id: project.id,
@@ -1595,7 +1642,8 @@ function formatExport(format: ExportFormat, artifact: ElectricalArtifact): { fil
   }
 }
 
-// Seed in-memory store from demo fixtures
+// Seed from demo fixtures, then overlay any persisted state so local work and
+// Render redeploys with a mounted disk keep their projects.
 const demoProject = JSON.parse(fs.readFileSync(path.join(__dirname, 'src/data/demo-project.json'), 'utf-8')) as ProjectSummary;
 const demoBuild = JSON.parse(fs.readFileSync(path.join(__dirname, 'src/data/demo-build.json'), 'utf-8')) as BuildArtifact;
 const demoElectrical = JSON.parse(fs.readFileSync(path.join(__dirname, 'src/data/demo-electrical.json'), 'utf-8')) as ElectricalArtifact;
@@ -1604,13 +1652,176 @@ const projectsStore = new Map<string, ProjectSummary>([[demoProject.id, demoProj
 const preferencesStore = new Map<string, BuildPreferences>([[demoProject.id, demoBuild.preferences]]);
 const buildsStore = new Map<string, BuildArtifact>([[demoProject.id, demoBuild]]);
 const electricalStore = new Map<string, ElectricalArtifact>([[demoProject.id, demoElectrical]]);
+const revisionsStore = new Map<string, ProjectRevision[]>();
+const sharesStore = new Map<string, ShareLink>();
+const commentsStore = new Map<string, ProjectComment[]>();
+const auditStore: Array<Record<string, unknown>> = [];
+const persistence = new JsonPersistence();
+
+const persisted = persistence.load();
+if (persisted) {
+  for (const project of persisted.projects as ProjectSummary[]) projectsStore.set(project.id, project);
+  for (const [id, prefs] of persisted.preferences) preferencesStore.set(id, prefs as BuildPreferences);
+  for (const [id, build] of persisted.builds) buildsStore.set(id, build as BuildArtifact);
+  for (const [id, electrical] of persisted.electrical) electricalStore.set(id, electrical as ElectricalArtifact);
+  for (const [id, list] of persisted.revisions) revisionsStore.set(id, list as ProjectRevision[]);
+  for (const share of persisted.shares as ShareLink[]) sharesStore.set(share.token, share);
+  for (const [id, list] of persisted.comments) commentsStore.set(id, list as ProjectComment[]);
+  for (const event of persisted.audit as Array<Record<string, unknown>>) auditStore.push(event);
+  console.log(`[persistence] restored ${projectsStore.size} projects from ${persistence.location}`);
+}
+
+function snapshot(): PersistedState {
+  return {
+    version: 1,
+    saved_at: new Date().toISOString(),
+    projects: [...projectsStore.values()],
+    preferences: [...preferencesStore.entries()],
+    builds: [...buildsStore.entries()],
+    electrical: [...electricalStore.entries()],
+    revisions: [...revisionsStore.entries()],
+    shares: [...sharesStore.values()],
+    comments: [...commentsStore.entries()],
+    audit: auditStore.slice(-500),
+  };
+}
+
+function persist(): void {
+  persistence.schedule(snapshot);
+}
+
+function audit(event: string, detail: Record<string, unknown>, req?: express.Request): void {
+  auditStore.push({
+    id: shortId('evt'),
+    at: new Date().toISOString(),
+    event,
+    ip: req?.ip ?? null,
+    ...detail,
+  });
+  if (auditStore.length > 500) auditStore.splice(0, auditStore.length - 500);
+}
+
+function pushRevision(projectId: string, build: BuildArtifact, label: string): ProjectRevision {
+  const list = revisionsStore.get(projectId) ?? [];
+  const revision: ProjectRevision = {
+    id: shortId('rev'),
+    project_id: projectId,
+    label,
+    created_at: new Date().toISOString(),
+    build: JSON.parse(JSON.stringify(build)) as BuildArtifact,
+  };
+  list.unshift(revision);
+  revisionsStore.set(projectId, list.slice(0, 20));
+  return revision;
+}
+
+function markBuildStale(projectId: string, reason: string): void {
+  const build = buildsStore.get(projectId);
+  if (!build) return;
+  build.stale = true;
+  build.stale_reason = reason;
+}
+
+function removeProject(projectId: string): void {
+  projectsStore.delete(projectId);
+  preferencesStore.delete(projectId);
+  buildsStore.delete(projectId);
+  electricalStore.delete(projectId);
+  revisionsStore.delete(projectId);
+  commentsStore.delete(projectId);
+  for (const [token, share] of sharesStore) {
+    if (share.project_id === projectId) sharesStore.delete(token);
+  }
+}
+
+function cloneProject(project: ProjectSummary, name: string): ProjectSummary {
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const clone: ProjectSummary = {
+    ...JSON.parse(JSON.stringify(project)),
+    id,
+    name,
+    slug: slugify(name),
+    status: 'draft',
+    owner_id: project.owner_id,
+    created_at: now,
+    updated_at: now,
+    specification: project.specification
+      ? {
+          ...project.specification,
+          id: crypto.randomUUID(),
+          project_id: id,
+          status: 'draft',
+          version: 1,
+          created_at: now,
+          updated_at: now,
+        }
+      : null,
+  };
+  projectsStore.set(id, clone);
+  const prefs = preferencesStore.get(project.id);
+  if (prefs) preferencesStore.set(id, { ...JSON.parse(JSON.stringify(prefs)), robot_name: name });
+  return clone;
+}
+
+function specValidationErrors(body: Record<string, unknown>): string[] {
+  const errors: string[] = [];
+  const summary = String(body.summary ?? '').trim();
+  if (summary.length < 12) errors.push('Summary must be at least 12 characters.');
+  if (summary.length > 2000) errors.push('Summary must be under 2000 characters.');
+  const dims = (body.dimensions ?? {}) as Record<string, unknown>;
+  for (const key of ['length_mm', 'width_mm', 'height_mm']) {
+    if (dims[key] !== undefined && dims[key] !== null) {
+      const value = Number(dims[key]);
+      if (!Number.isFinite(value) || value <= 0 || value > 5000) {
+        errors.push(`${key} must be a positive number under 5000.`);
+      }
+    }
+  }
+  if (body.requirements !== undefined && !Array.isArray(body.requirements)) {
+    errors.push('Requirements must be a list.');
+  }
+  if (body.constraints !== undefined && !Array.isArray(body.constraints)) {
+    errors.push('Constraints must be a list.');
+  }
+  const payload = Number(body.payload_capacity_kg);
+  if (Number.isFinite(payload) && payload < 0) errors.push('Payload cannot be negative.');
+  return errors;
+}
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+  app.use(securityHeaders());
+  app.use(requestLogger());
+  app.use(rateLimit({ windowMs: 60_000, max: 240, keyPrefix: 'api' }));
   app.use(express.json({ limit: '2mb' }));
 
   app.get('/health', (_req, res) => {
-    res.json({ status: 'ok', service: 'albayraq-api' });
+    res.json({ status: 'ok', service: 'albayraq-api', uptime_s: Math.round(process.uptime()) });
+  });
+
+  app.get('/metrics', (_req, res) => {
+    res.json({
+      service: 'albayraq-api',
+      uptime_s: Math.round(process.uptime()),
+      memory_mb: Math.round(process.memoryUsage().heapUsed / 1024 / 1024),
+      projects: projectsStore.size,
+      builds: buildsStore.size,
+      revisions: [...revisionsStore.values()].reduce((sum, list) => sum + list.length, 0),
+      shares: sharesStore.size,
+      comments: [...commentsStore.values()].reduce((sum, list) => sum + list.length, 0),
+      data_file: persistence.location,
+    });
+  });
+
+  app.get('/api/v1/admin/backup', (req, res) => {
+    const token = process.env.ADMIN_TOKEN;
+    if (token && req.headers.authorization !== `Bearer ${token}`) {
+      return res.status(401).json({ detail: 'Admin token required' });
+    }
+    return res.json(snapshot());
   });
 
   app.post('/api/v1/intent/identify', async (req, res) => {
@@ -1622,9 +1833,34 @@ async function startServer() {
     return res.json(result);
   });
 
-  app.get('/api/v1/projects', (_req, res) => {
-    const items = [...projectsStore.values()].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
-    res.json({ items, total: items.length });
+  app.get('/api/v1/projects', (req, res) => {
+    const status = String(req.query.status ?? '').trim();
+    const robotType = String(req.query.robot_type ?? '').trim();
+    const search = String(req.query.search ?? '').trim().toLowerCase();
+    const sort = String(req.query.sort ?? 'updated').trim();
+    const includeArchived = req.query.include_archived === '1';
+    const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+    const pageSize = Math.min(100, Math.max(1, Number(req.query.page_size ?? 50) || 50));
+
+    let items = [...projectsStore.values()];
+    if (!includeArchived && !status) items = items.filter((project) => project.status !== 'archived');
+    if (status) items = items.filter((project) => project.status === status);
+    if (robotType) items = items.filter((project) => project.robot_type === robotType);
+    if (search) {
+      items = items.filter((project) =>
+        `${project.name} ${project.description} ${project.robot_type}`.toLowerCase().includes(search),
+      );
+    }
+    items.sort((a, b) => {
+      if (sort === 'name') return a.name.localeCompare(b.name);
+      if (sort === 'budget') return Number(b.budget_max_jod ?? 0) - Number(a.budget_max_jod ?? 0);
+      if (sort === 'created') return b.created_at.localeCompare(a.created_at);
+      return b.updated_at.localeCompare(a.updated_at);
+    });
+
+    const total = items.length;
+    const paged = items.slice((page - 1) * pageSize, page * pageSize);
+    res.json({ items: paged, total, page, page_size: pageSize });
   });
 
   app.post('/api/v1/projects', (req, res) => {
@@ -1671,6 +1907,8 @@ async function startServer() {
     };
 
     projectsStore.set(id, project);
+    audit('project.created', { project_id: id, name, robot_type: robotType }, req);
+    persist();
     res.status(201).json(project);
   });
 
@@ -1678,6 +1916,186 @@ async function startServer() {
     const project = projectsStore.get(req.params.id);
     if (!project) return res.status(404).json({ detail: 'Project not found' });
     return res.json(project);
+  });
+
+  app.patch('/api/v1/projects/:id', (req, res) => {
+    const project = projectsStore.get(req.params.id);
+    if (!project) return res.status(404).json({ detail: 'Project not found' });
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (body.name !== undefined) {
+      const name = String(body.name).trim();
+      if (name.length < 2) return res.status(400).json({ detail: 'Project name must be at least 2 characters.' });
+      project.name = name;
+      project.slug = slugify(name);
+      const prefs = preferencesStore.get(project.id);
+      if (prefs) prefs.robot_name = name;
+    }
+    if (body.description !== undefined) {
+      project.description = String(body.description);
+      const prefs = preferencesStore.get(project.id);
+      if (prefs) prefs.description = project.description;
+    }
+    if (body.difficulty !== undefined) {
+      project.difficulty = String(body.difficulty) as Difficulty;
+      const prefs = preferencesStore.get(project.id);
+      if (prefs) prefs.difficulty = project.difficulty;
+    }
+    if (body.robot_type !== undefined) {
+      project.robot_type = String(body.robot_type) as RobotType;
+      const prefs = preferencesStore.get(project.id);
+      if (prefs) prefs.robot_type = project.robot_type;
+    }
+    if (body.status !== undefined) {
+      const status = String(body.status) as ProjectStatus;
+      if (!['draft', 'planning', 'in_progress', 'ready', 'archived'].includes(status)) {
+        return res.status(400).json({ detail: 'Unknown project status.' });
+      }
+      project.status = status;
+    }
+    if (body.budget_max_jod !== undefined) {
+      const budget = budgetFromRequest(body, project.budget_max_jod ?? 150);
+      if (budget <= 0) return res.status(400).json({ detail: 'Budget must be greater than zero.' });
+      project.budget_max_jod = budget;
+      const prefs = preferencesStore.get(project.id);
+      if (prefs) {
+        prefs.budget_max_jod = budget;
+        prefs.budget_tier = budgetTierForJod(budget);
+        prefs.build_strategy = strategyForTier(prefs.budget_tier);
+      }
+      if (project.specification) project.specification.constraints = [`Budget max ${budget} JD`];
+      markBuildStale(project.id, 'Budget changed — regenerate to re-plan parts.');
+    }
+    if (body.target_platform !== undefined && project.specification) {
+      project.specification.target_platform = String(body.target_platform) as TargetPlatform;
+      project.specification.version += 1;
+      project.specification.updated_at = new Date().toISOString();
+      markBuildStale(project.id, 'Target platform changed — regenerate wiring and firmware.');
+    }
+
+    project.updated_at = new Date().toISOString();
+    audit('project.updated', { project_id: project.id, fields: Object.keys(body) }, req);
+    persist();
+    return res.json(project);
+  });
+
+  app.delete('/api/v1/projects/:id', (req, res) => {
+    const project = projectsStore.get(req.params.id);
+    if (!project) return res.status(404).json({ detail: 'Project not found' });
+    removeProject(project.id);
+    audit('project.deleted', { project_id: project.id, name: project.name }, req);
+    persist();
+    return res.status(204).send();
+  });
+
+  app.post('/api/v1/projects/:id/duplicate', (req, res) => {
+    const project = projectsStore.get(req.params.id);
+    if (!project) return res.status(404).json({ detail: 'Project not found' });
+    const name = String(req.body?.name ?? `${project.name} copy`).trim() || `${project.name} copy`;
+    const clone = cloneProject(project, name);
+    const build = buildsStore.get(project.id);
+    if (build) {
+      const copiedBuild = JSON.parse(JSON.stringify(build)) as BuildArtifact;
+      copiedBuild.project_id = clone.id;
+      copiedBuild.project_name = clone.name;
+      buildsStore.set(clone.id, copiedBuild);
+      const electrical = electricalStore.get(project.id);
+      if (electrical) {
+        const copiedElectrical = JSON.parse(JSON.stringify(electrical)) as ElectricalArtifact;
+        copiedElectrical.project_id = clone.id;
+        copiedElectrical.project_name = clone.name;
+        electricalStore.set(clone.id, copiedElectrical);
+      }
+    }
+    audit('project.duplicated', { from: project.id, to: clone.id }, req);
+    persist();
+    return res.status(201).json(clone);
+  });
+
+  app.post('/api/v1/projects/:id/archive', (req, res) => {
+    const project = projectsStore.get(req.params.id);
+    if (!project) return res.status(404).json({ detail: 'Project not found' });
+    const archived = req.body?.archived === false ? false : true;
+    project.status = archived ? 'archived' : 'planning';
+    project.updated_at = new Date().toISOString();
+    audit(archived ? 'project.archived' : 'project.unarchived', { project_id: project.id }, req);
+    persist();
+    return res.json(project);
+  });
+
+  /* ----------------------------- Specification ---------------------------- */
+
+  app.get('/api/v1/projects/:id/specification', (req, res) => {
+    const project = projectsStore.get(req.params.id);
+    if (!project) return res.status(404).json({ detail: 'Project not found' });
+    if (!project.specification) return res.status(404).json({ detail: 'Specification not found' });
+    return res.json({ specification: project.specification, errors: [] });
+  });
+
+  app.put('/api/v1/projects/:id/specification', (req, res) => {
+    const project = projectsStore.get(req.params.id);
+    if (!project) return res.status(404).json({ detail: 'Project not found' });
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const errors = specValidationErrors(body);
+    if (errors.length) return res.status(422).json({ detail: errors[0], errors });
+
+    const now = new Date().toISOString();
+    const current = project.specification;
+    const next = {
+      id: current?.id ?? crypto.randomUUID(),
+      project_id: project.id,
+      summary: String(body.summary ?? current?.summary ?? project.description),
+      use_case: String(body.use_case ?? current?.use_case ?? ''),
+      environment: String(body.environment ?? current?.environment ?? 'bench / indoor'),
+      target_platform: (body.target_platform ?? current?.target_platform ?? 'esp32') as TargetPlatform,
+      drive_type: (body.drive_type ?? current?.drive_type ?? 'differential') as DriveType,
+      power_source: String(body.power_source ?? current?.power_source ?? ''),
+      payload_capacity_kg:
+        body.payload_capacity_kg !== undefined
+          ? Number(body.payload_capacity_kg)
+          : (current?.payload_capacity_kg ?? null),
+      dimensions: (body.dimensions ?? current?.dimensions ?? { length_mm: null, width_mm: null, height_mm: null }) as {
+        length_mm: number | null;
+        width_mm: number | null;
+        height_mm: number | null;
+      },
+      requirements: Array.isArray(body.requirements)
+        ? (body.requirements as string[])
+        : (current?.requirements ?? []),
+      constraints: Array.isArray(body.constraints)
+        ? (body.constraints as string[])
+        : (current?.constraints ?? []),
+      status: 'draft',
+      version: (current?.version ?? 0) + 1,
+      created_at: current?.created_at ?? now,
+      updated_at: now,
+    };
+    project.specification = next;
+    project.updated_at = now;
+    if (body.robot_type) project.robot_type = String(body.robot_type) as RobotType;
+    if (body.difficulty) project.difficulty = String(body.difficulty) as Difficulty;
+    if (body.budget_max_jod !== undefined) {
+      project.budget_max_jod = budgetFromRequest(body, project.budget_max_jod ?? 150);
+    }
+    markBuildStale(project.id, 'Specification edited — regenerate to apply it.');
+    audit('specification.updated', { project_id: project.id, version: next.version }, req);
+    persist();
+    return res.json({ specification: next, errors: [] });
+  });
+
+  app.post('/api/v1/projects/:id/specification/approve', (req, res) => {
+    const project = projectsStore.get(req.params.id);
+    if (!project) return res.status(404).json({ detail: 'Project not found' });
+    if (!project.specification) return res.status(404).json({ detail: 'Specification not found' });
+    const errors = specValidationErrors(project.specification as unknown as Record<string, unknown>);
+    if (errors.length) return res.status(422).json({ detail: errors[0], errors });
+    project.specification.status = 'approved';
+    project.specification.updated_at = new Date().toISOString();
+    project.status = 'planning';
+    project.updated_at = project.specification.updated_at;
+    audit('specification.approved', { project_id: project.id, version: project.specification.version }, req);
+    persist();
+    return res.json({ specification: project.specification, errors: [] });
   });
 
   app.put('/api/v1/projects/:id/preferences', (req, res) => {
@@ -1714,6 +2132,9 @@ async function startServer() {
       project.specification.constraints = [`Budget max ${budgetJod} JD`];
     }
     project.updated_at = new Date().toISOString();
+    markBuildStale(project.id, 'Preferences changed — regenerate to apply them.');
+    audit('preferences.updated', { project_id: project.id, budget_jod: budgetJod }, req);
+    persist();
     return res.json(prefs);
   });
 
@@ -1747,11 +2168,16 @@ async function startServer() {
     };
 
     const { build, electrical } = generateCustomBuild(project, prefs);
+    build.stale = false;
+    build.stale_reason = null;
     project.status = 'ready';
-    if (project.specification) project.specification.status = 'generated';
+    if (project.specification) project.specification.status = 'approved';
     project.updated_at = build.generated_at;
     buildsStore.set(project.id, build);
     electricalStore.set(project.id, electrical);
+    pushRevision(project.id, build, req.body?.force ? 'Regenerated from current inputs' : 'Initial generation');
+    audit('build.generated', { project_id: project.id, total_jod: build.cost?.total_jod }, req);
+    persist();
     return res.json(build);
   });
 
@@ -1765,6 +2191,235 @@ async function startServer() {
     const electrical = electricalStore.get(req.params.id);
     if (!electrical) return res.status(404).json({ detail: 'Electrical artifact not found' });
     return res.json(electrical);
+  });
+
+  /* ------------------------------- Revisions ------------------------------ */
+
+  app.get('/api/v1/projects/:id/revisions', (req, res) => {
+    const project = projectsStore.get(req.params.id);
+    if (!project) return res.status(404).json({ detail: 'Project not found' });
+    const items = (revisionsStore.get(project.id) ?? []).map((revision) => ({
+      id: revision.id,
+      project_id: revision.project_id,
+      label: revision.label,
+      created_at: revision.created_at,
+      total_jod: revision.build.cost?.total_jod ?? null,
+      error_count: revision.build.validation?.error_count ?? 0,
+    }));
+    return res.json({ items, total: items.length });
+  });
+
+  app.get('/api/v1/projects/:id/revisions/:revisionId', (req, res) => {
+    const revision = (revisionsStore.get(req.params.id) ?? []).find((item) => item.id === req.params.revisionId);
+    if (!revision) return res.status(404).json({ detail: 'Revision not found' });
+    return res.json(revision);
+  });
+
+  app.post('/api/v1/projects/:id/revisions/:revisionId/restore', (req, res) => {
+    const project = projectsStore.get(req.params.id);
+    if (!project) return res.status(404).json({ detail: 'Project not found' });
+    const revision = (revisionsStore.get(project.id) ?? []).find((item) => item.id === req.params.revisionId);
+    if (!revision) return res.status(404).json({ detail: 'Revision not found' });
+
+    const current = buildsStore.get(project.id);
+    if (current) pushRevision(project.id, current, 'Before restore');
+
+    const restored = JSON.parse(JSON.stringify(revision.build)) as BuildArtifact;
+    restored.stale = false;
+    restored.stale_reason = null;
+    buildsStore.set(project.id, restored);
+    electricalStore.set(project.id, {
+      project_id: project.id,
+      project_name: restored.project_name,
+      agent_run_id: crypto.randomUUID(),
+      generated_at: new Date().toISOString(),
+      plan: restored.electrical,
+      bom: restored.research,
+      total_estimated_jod: Number(restored.cost?.total_jod ?? 0),
+      export_formats: electricalStore.get(project.id)?.export_formats ?? [],
+    } as ElectricalArtifact);
+    project.status = 'ready';
+    project.updated_at = new Date().toISOString();
+    audit('revision.restored', { project_id: project.id, revision_id: revision.id }, req);
+    persist();
+    return res.json(restored);
+  });
+
+  /* -------------------------------- Shares -------------------------------- */
+
+  app.post('/api/v1/projects/:id/shares', (req, res) => {
+    const project = projectsStore.get(req.params.id);
+    if (!project) return res.status(404).json({ detail: 'Project not found' });
+    const days = Math.min(365, Math.max(1, Number(req.body?.expires_in_days ?? 7) || 7));
+    const now = new Date();
+    const token = shortId('shr');
+    const share: ShareLink = {
+      token,
+      project_id: project.id,
+      label: String(req.body?.label ?? 'Shared build').slice(0, 120),
+      created_at: now.toISOString(),
+      expires_at: new Date(now.getTime() + days * 86_400_000).toISOString(),
+      revoked_at: null,
+      url: `/share/${token}`,
+    };
+    sharesStore.set(token, share);
+    audit('share.created', { project_id: project.id, token }, req);
+    persist();
+    return res.status(201).json(share);
+  });
+
+  app.get('/api/v1/projects/:id/shares', (req, res) => {
+    const project = projectsStore.get(req.params.id);
+    if (!project) return res.status(404).json({ detail: 'Project not found' });
+    const items = [...sharesStore.values()].filter((share) => share.project_id === project.id);
+    return res.json({ items, total: items.length });
+  });
+
+  app.delete('/api/v1/projects/:id/shares/:token', (req, res) => {
+    const share = sharesStore.get(req.params.token);
+    if (!share || share.project_id !== req.params.id) {
+      return res.status(404).json({ detail: 'Share link not found' });
+    }
+    share.revoked_at = new Date().toISOString();
+    audit('share.revoked', { project_id: share.project_id, token: share.token }, req);
+    persist();
+    return res.json(share);
+  });
+
+  app.get('/api/v1/shared/:token', (req, res) => {
+    const share = sharesStore.get(req.params.token);
+    if (!share) return res.status(404).json({ detail: 'Share link not found' });
+    if (share.revoked_at) return res.status(410).json({ detail: 'This share link was revoked.' });
+    if (share.expires_at && new Date(share.expires_at).getTime() < Date.now()) {
+      return res.status(410).json({ detail: 'This share link has expired.' });
+    }
+    const project = projectsStore.get(share.project_id);
+    const build = buildsStore.get(share.project_id);
+    if (!project || !build) return res.status(404).json({ detail: 'Shared project no longer exists' });
+    return res.json({
+      share: { label: share.label, expires_at: share.expires_at },
+      project,
+      build,
+    });
+  });
+
+  /* ------------------------------- Comments ------------------------------- */
+
+  app.get('/api/v1/projects/:id/comments', (req, res) => {
+    const project = projectsStore.get(req.params.id);
+    if (!project) return res.status(404).json({ detail: 'Project not found' });
+    const items = commentsStore.get(project.id) ?? [];
+    return res.json({ items, total: items.length });
+  });
+
+  app.post('/api/v1/projects/:id/comments', (req, res) => {
+    const project = projectsStore.get(req.params.id);
+    if (!project) return res.status(404).json({ detail: 'Project not found' });
+    const body = String(req.body?.body ?? '').trim();
+    if (body.length < 1 || body.length > 2000) {
+      return res.status(422).json({ detail: 'Comment must be between 1 and 2000 characters.' });
+    }
+    const comment: ProjectComment = {
+      id: shortId('cmt'),
+      project_id: project.id,
+      artifact: String(req.body?.artifact ?? 'overview').slice(0, 60),
+      ref: String(req.body?.ref ?? '').slice(0, 120),
+      author: String(req.body?.author ?? 'Maker').slice(0, 80),
+      body,
+      created_at: new Date().toISOString(),
+    };
+    const list = commentsStore.get(project.id) ?? [];
+    list.unshift(comment);
+    commentsStore.set(project.id, list);
+    persist();
+    return res.status(201).json(comment);
+  });
+
+  app.delete('/api/v1/projects/:id/comments/:commentId', (req, res) => {
+    const list = commentsStore.get(req.params.id) ?? [];
+    const next = list.filter((comment) => comment.id !== req.params.commentId);
+    if (next.length === list.length) return res.status(404).json({ detail: 'Comment not found' });
+    commentsStore.set(req.params.id, next);
+    persist();
+    return res.status(204).send();
+  });
+
+  /* ---------------------------- Price provenance -------------------------- */
+
+  app.post('/api/v1/projects/:id/refresh-prices', (req, res) => {
+    const build = buildsStore.get(req.params.id);
+    if (!build) return res.status(404).json({ detail: 'Build artifact not found' });
+    const observedAt = new Date().toISOString();
+    if (build.research) {
+      build.research.price_observed_at = observedAt;
+      build.research.price_source = 'Curated JOD catalog; evaluated at the cheapest selected-store offer.';
+      for (const item of build.research.bill_of_materials) {
+        if (!item.selection) continue;
+        item.selection.offers = (item.selection.offers ?? []).map((offer) => ({
+          ...offer,
+          observed_at: observedAt,
+        }));
+        if (item.selection.cheapest_price_jod) {
+          item.selection.price_jod = item.selection.cheapest_price_jod;
+        }
+      }
+    }
+    if (build.cost) {
+      build.cost.assumptions = [
+        ...build.cost.assumptions.filter((line) => !line.startsWith('Prices observed')),
+        `Prices observed ${observedAt}.`,
+      ];
+    }
+    audit('prices.refreshed', { project_id: req.params.id }, req);
+    persist();
+    return res.json(build);
+  });
+
+  /* ------------------------------- Exports -------------------------------- */
+
+  app.get('/api/v1/projects/:id/guide', (req, res) => {
+    const project = projectsStore.get(req.params.id);
+    const build = buildsStore.get(req.params.id);
+    if (!project || !build) return res.status(404).send('Build not found');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.send(renderGuideHtml(project.name, build));
+  });
+
+  app.get('/api/v1/projects/:id/export/bundle.zip', (req, res) => {
+    const project = projectsStore.get(req.params.id);
+    const build = buildsStore.get(req.params.id);
+    const electrical = electricalStore.get(req.params.id);
+    if (!project || !build) return res.status(404).json({ detail: 'Build artifact not found' });
+
+    const files: Array<{ name: string; content: string | Buffer }> = [
+      { name: 'project.json', content: JSON.stringify(project, null, 2) },
+      { name: 'build.json', content: JSON.stringify(build, null, 2) },
+      { name: 'README.md', content: `# ${project.name}\n\nGenerated by Albayraq on ${build.generated_at}.\n\n- Total: ${build.cost?.total_jod ?? '—'} JD\n- Budget tier: ${build.budget_plan?.tier ?? '—'}\n- Validation: ${build.validation?.error_count ?? 0} errors, ${build.validation?.warning_count ?? 0} warnings\n` },
+      { name: 'guide.html', content: renderGuideHtml(project.name, build) },
+    ];
+    if (electrical) {
+      files.push({ name: 'electrical.json', content: JSON.stringify(electrical, null, 2) });
+      for (const format of ['bom-csv', 'wiring-csv', 'pinout-csv', 'markdown', 'kicad-netlist'] as ExportFormat[]) {
+        const exported = formatExport(format, electrical);
+        files.push({ name: `electrical/${exported.filename}`, content: exported.body });
+      }
+    }
+    for (const doc of build.documentation?.files ?? []) {
+      files.push({ name: `docs/${doc.path}`, content: doc.content });
+    }
+    for (const bundle of build.programming?.bundles ?? []) {
+      for (const file of bundle.files) {
+        files.push({ name: `firmware/${bundle.language}/${file.path}`, content: file.content });
+      }
+    }
+    if (build.mechanical?.stl_ascii) {
+      files.push({ name: `mechanical/${build.mechanical.stl_filename || 'chassis.stl'}`, content: build.mechanical.stl_ascii });
+    }
+
+    const zip = createZip(files);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${slugify(project.name)}-build.zip"`);
+    return res.send(zip);
   });
 
   app.patch('/api/v1/projects/:id/print-settings', (req, res) => {
@@ -1804,6 +2459,7 @@ async function startServer() {
             : 'within';
     }
 
+    persist();
     return res.json(build);
   });
 
@@ -1833,6 +2489,13 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Albayraq server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(signal, () => {
+    persistence.flush(snapshot);
+    process.exit(0);
   });
 }
 

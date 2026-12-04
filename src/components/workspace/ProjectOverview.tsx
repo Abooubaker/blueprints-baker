@@ -1,4 +1,4 @@
-import { ArrowRight, Check, Gauge, RefreshCw, Wallet } from 'lucide-react';
+import { ArrowRight, Check, Download, FileText, Gauge, RefreshCw, Settings2, TriangleAlert, Wallet } from 'lucide-react';
 import { useState } from 'react';
 import { Button, ProgressBar } from '@/src/components/ui/Primitives';
 import { api } from '@/src/lib/api';
@@ -61,7 +61,27 @@ export function ProjectOverview({
             {build.specification?.summary || project.description}
           </p>
         </div>
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <a
+            href={api.guideUrl(project.id)}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-white/12 bg-surface px-3 font-mono text-[11px] text-muted hover:text-ink hover:border-signal/50 transition-colors"
+          >
+            <FileText className="size-3.5 text-signal" />
+            Guide
+          </a>
+          <a
+            href={api.bundleUrl(project.id)}
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-white/12 bg-surface px-3 font-mono text-[11px] text-muted hover:text-ink hover:border-signal/50 transition-colors"
+          >
+            <Download className="size-3.5 text-signal" />
+            Bundle
+          </a>
+          <Button variant="secondary" size="sm" onClick={() => onNavigate(`/projects/${project.id}/manage`)}>
+            <Settings2 className="size-3.5" />
+            Manage
+          </Button>
           <Button
             variant="secondary"
             size="sm"
@@ -73,6 +93,22 @@ export function ProjectOverview({
           </Button>
         </div>
       </div>
+
+      {build.stale ? (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border border-warn/40 bg-warn/[0.06] px-4 py-3">
+          <p className="flex items-start gap-2 text-xs text-warn">
+            <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
+            <span>
+              This build is stale: {build.stale_reason ?? 'inputs changed since it was generated.'} Regenerate
+              to re-plan parts, wiring, and firmware.
+            </span>
+          </p>
+          <Button size="sm" onClick={() => void handleRegenerate()} disabled={regenerating}>
+            <RefreshCw className={`size-3.5 ${regenerating ? 'animate-spin' : ''}`} />
+            Regenerate now
+          </Button>
+        </div>
+      ) : null}
 
       {/* Metrics Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-px bg-line-soft border border-line-soft">
